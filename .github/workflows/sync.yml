@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 1
           sparse-checkout-cone-mode: false
@@ -25,11 +25,11 @@ jobs:
             /sync.py
             /test_sync.py
             /sync-state.json
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
       - run: 'python -m pip install --only-binary=:all: zstandard==0.26.0'
-      - run: python -m unittest -v test_sync
+      - run: python -m unittest -b -v test_sync
       - name: Fetch and compress public battles
         run: |
           git ls-files -- battles/ > "$RUNNER_TEMP/known.txt"
