@@ -1,4 +1,6 @@
 import json
+import threading
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,7 +32,34 @@ class TestSync(unittest.TestCase):
             self.assertEqual(obj['Summary']['Participants'], [dict(Id=3, Name='003')])
             self.assertEqual(json.loads((root / 'sync-state.json').read_bytes())['pending'], [2])
             sync.sync(root, known, get)
-            self.assertEqual(calls, ['/2/meta', '/3/meta', '/2/meta'])
+            self.assertCountEqual(calls, ['/2/meta', '/3/meta', '/2/meta'])
+
+    def test_parallel_progress_and_throttle(self):
+        barrier = threading.Barrier(2, timeout=5)
+        reported = threading.Event()
+
+        def log(message, **kwargs):
+            if 'Processed' in message and 'failed 1' in message:
+                reported.set()
+
+        def get(path):
+            if path.startswith('/search'):
+                return dict(items=[dict(id=i, date='2026-12-27T13:00:00Z', isPublic=True)
+                                   for i in range(1, 5)], totalPages=1)
+            barrier.wait()
+            if path == '/1/meta':
+                raise sync.HTTPError(path, 429, 'rate limit', {}, None)
+            self.assertEqual(path, '/2/meta')
+            self.assertTrue(reported.wait(5))
+            return dict(id=2, summary=dict(Participants=[dict(Id=2)]),
+                        details=dict(FightStatistic=dict(Data={'2': {}}), UnitInfos=[], UnitDeaths=[]))
+
+        with tempfile.TemporaryDirectory() as d, patch.object(sync, 'WORKERS', 2), \
+                patch.object(sync, 'print', log, create=True):
+            root = Path(d)
+            files = sync.sync(root, set(), get, interval=0.05)
+            self.assertEqual(files, ['battles/0/2.json.zst', 'sync-state.json'])
+            self.assertEqual(json.loads((root / 'sync-state.json').read_bytes())['pending'], [1, 3, 4])
 
     def test_failed_search_keeps_checkpoint(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,5 +1,7 @@
 """Incremental archive of public battle metadata. Python 3.12 + zstandard."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import threading
 import json
 import time
 import urllib.request
@@ -12,7 +14,8 @@ import zstandard
 
 API = 'https://api.brokenarrowgame.store/replay'
 OVERLAP = 80 * 60
-COMPRESS = zstandard.ZstdCompressor(level=9, write_checksum=True)
+WORKERS = 16
+LOCAL = threading.local()
 
 
 def fetch(path):
@@ -73,7 +76,9 @@ def encode(bid, header, meta):
     for k in ('WinnerTeam', 'MapId', 'VictoryLevel', 'EndMatchReason', 'LobbyType'):
         if obj.get(k) is None:
             obj[k] = stat.get('Type' if k == 'LobbyType' else k)
-    return COMPRESS.compress(json.dumps(obj, ensure_ascii=False, separators=(',', ':'),
+    if not hasattr(LOCAL, 'compressor'):
+        LOCAL.compressor = zstandard.ZstdCompressor(level=9, write_checksum=True)
+    return LOCAL.compressor.compress(json.dumps(obj, ensure_ascii=False, separators=(',', ':'),
                                         allow_nan=False).encode())
 
 
@@ -103,40 +108,99 @@ def discover(previous, get):
     return head, found
 
 
-def sync(root, known, get=fetch, budget=2100):
+def sync(root, known, get=fetch, budget=2100, interval=30):
     start = time.monotonic()
+    stop = threading.Event()
+    status = 'Searching for public battles'
+
+    def report():
+        while not stop.wait(interval):
+            print(f'[{time.monotonic()-start:.0f}s] {status}', flush=True)
+
+    def update(message):
+        nonlocal status
+        status = message
+
+    print(status, flush=True)
+    reporter = threading.Thread(target=report, daemon=True)
+    reporter.start()
+    try:
+        return collect(root, known, get, start + budget, update)
+    finally:
+        stop.set()
+        reporter.join()
+
+
+def collect(root, known, get, deadline, update):
     state = root / 'sync-state.json'
     old = json.loads(state.read_bytes()) if state.exists() else {}
-    head, headers = discover(old.get('head', 0), get)
+
+    def search(path):
+        update(f'Searching public battles: {path}')
+        return get(path)
+
+    head, headers = discover(old.get('head', 0), search)
     pending = set(old.get('pending', [])) | headers.keys()
     if not all(type(i) is int and i > 0 for i in pending):
         raise ValueError('Invalid queue')
     files = []
+    queue = []
     for bid in sorted(pending):
-        if time.monotonic() - start > budget:
-            break
         path = f'battles/{bid//1000}/{bid}.json.zst'
         dest = root / path
         if path in known or dest.is_file():
             pending.remove(bid)
-            continue
-        try:
-            header = headers.get(bid) or get(f'/{bid}')
-            if header.get('isPublic') is False:
-                pending.remove(bid)
-                continue
-            data = encode(bid, header, get(f'/{bid}/meta'))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f'::warning::Battle {bid}: {type(exc).__name__}; queued for retry')
-            if isinstance(exc, HTTPError) and exc.code == 429:
+        else:
+            queue.append((bid, path))
+
+    def download(bid):
+        header = headers.get(bid) or get(f'/{bid}')
+        if header.get('isPublic') is False:
+            return None
+        return encode(bid, header, get(f'/{bid}/meta'))
+
+    total = len(queue)
+    print(f'Download queue: {total}; up to {WORKERS} workers', flush=True)
+    active = {}
+    sent = failed = streak = 0
+    limit = WORKERS
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        while True:
+            while sent < total and len(active) < limit and time.monotonic() < deadline:
+                bid, path = queue[sent]
+                active[pool.submit(download, bid)] = (bid, path)
+                sent += 1
+            done = sent - len(active)
+            update(f'Processed {done}/{total} ({done/max(total,1):.1%}); saved {len(files)}; '
+                   f'active {len(active)}; failed {failed}; remaining {len(pending)}')
+            if not active:
                 break
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix('.tmp')
-        tmp.write_bytes(data)
-        tmp.replace(dest)
-        files.append(path)
-        pending.remove(bid)
+            for future in wait(active, return_when=FIRST_COMPLETED).done:
+                bid, path = active.pop(future)
+                try:
+                    data = future.result()
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    failed += 1
+                    reason = f'HTTP {exc.code}' if isinstance(exc, HTTPError) else type(exc).__name__
+                    print(f'::warning::Battle {bid}: {reason}; queued for retry', flush=True)
+                    if isinstance(exc, HTTPError) and exc.code == 429:
+                        limit = 0  # Drain in-flight requests; preserve the rest for next sync.
+                    elif limit and isinstance(exc, OSError):
+                        limit = max(1, limit // 2)
+                    streak = 0
+                    continue
+                if data is not None:
+                    dest = root / path
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dest.with_suffix('.tmp')
+                    tmp.write_bytes(data)
+                    tmp.replace(dest)
+                    files.append(path)
+                pending.remove(bid)
+                streak += 1
+                if streak >= 32 and 0 < limit < WORKERS:
+                    limit += 1
+                    streak = 0
     state.with_suffix('.tmp').write_text(json.dumps({'head': head, 'pending': sorted(pending)}) + '\n',
                                          encoding='utf8')
     state.with_suffix('.tmp').replace(state)
